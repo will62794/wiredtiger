@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>WiredTiger Formal Models — Spec↔Code Map</title>
+<style>
+  body { font-family: sans-serif; margin: 2rem; max-width: 60rem; }
+  table { border-collapse: collapse; margin: 1rem 0; }
+  th, td { border: 1px solid #ccc; padding: 0.35rem 0.7rem; text-align: left; }
+  code { background: #f4f4f4; padding: 0 0.25rem; }
+  .todo { color: #b00; }
+</style>
+</head>
+<body>
+<h1>WiredTiger Formal Models — Spec↔Code Map</h1>
+<p>Structured mapping between the TLA+ specs in <code>formal/</code> and the
+codebase. Every spec element points at its code counterpart, including what is
+deliberately abstracted away. Maintained as the models progress; kept as data so
+it can be validated (do referenced functions still exist?) and rendered into a
+browser UI.</p>
+
+<h2>L0 <code>ATxn</code> — external transactional KV API</h2>
+<p>Spec: <code>formal/specs/ATxn.tla</code> (drafted, parses, sanity-simulated; TLAPS proofs pending).</p>
+<table>
+  <tr><th>Spec element</th><th>Code counterpart</th><th>Abstractions</th></tr>
+  <tr><td><code>version[k][ts]</code> commit-version log</td><td>update chains on pages + history store (modeled as one log)</td><td>storage split deferred to L2; no value bytes, keys opaque</td></tr>
+  <tr><td><code>Begin/Write/Commit/Abort/Read</code></td><td><code>__wt_session_begin_transaction</code>, cursor ops, <code>__wt_txn_commit</code> / <code>__wt_txn_rollback</code> (src/txn/txn.c)</td><td>single-op keys, no schema/table layer, no bulk cursor ops</td></tr>
+  <tr><td>commit consumes fresh timestamp (<code>c &gt; now</code>)</td><td><code>txn_global.current_id</code> allocation</td><td>no timestamps set by client</td></tr>
+  <tr><td><code>NoWWConflict</code> (first-committer-wins)</td><td>write-write conflict detection in <code>__wt_txn_commit</code></td><td>range/truncate conflicts excluded</td></tr>
+</table>
+
+<h2>L1 <code>TxnLayer</code> — transaction layer (refines L0)</h2>
+<p>Spec: <code>formal/specs/TxnLayer.tla</code> (drafted, parses, sanity-simulated clean; refinement proof = milestone M2, obligations OB-1..OB-5 listed in the file).</p>
+<table>
+  <tr><th>Spec element</th><th>Code counterpart</th><th>Abstractions</th></tr>
+  <tr><td><code>SnapshotAt(stable)</code>, snapshot capture at Begin</td><td><code>__wt_txn_get_snapshot</code> (src/txn/txn.c:461)</td><td>snapshot keyed by commit timestamps, not txn ids; no read timestamps set by clients</td></tr>
+  <tr><td><code>SnapshotSound/Complete</code></td><td>snapshot-array semantics (<code>snap_min</code>/<code>snap_max</code>, src/include/txn.h:355)</td><td>only <code>__wt_txn_visible_all</code> semantics; the <code>__wt_txn_visible</code> variant (durable-ts nuance) deferred to L3</td></tr>
+  <tr><td><code>VisibleVal</code> (newest version in snapshot)</td><td><code>__wt_txn_visible_all</code> + update-chain scan (src/include/txn_inline.h:1143)</td><td>single version chain; no HS/page routing until L2</td></tr>
+  <tr><td><code>oldest</code> + <code>OldestFloor</code> / <code>AdvanceOldest</code></td><td><code>oldest_id</code> (src/include/txn.h:194) and its advancement rules</td><td>no sweep/GC pressure model (L2)</td></tr>
+  <tr><td><code>stable</code> + <code>StablePrefix</code> / <code>AdvanceStable</code></td><td><code>stable_timestamp</code> (src/include/txn.h:213)</td><td>no client-set pinned stable / MongoDB interaction</td></tr>
+  <tr><td><code>durable</code> + <code>AdvanceDurable</code></td><td><code>durable_timestamp</code> (src/include/txn.h:196)</td><td>monotone counter only; recovery semantics arrive at L3</td></tr>
+  <tr><td><code>SnapshotNoConflict</code></td><td>commit-time conflict check against snapshot in <code>__wt_txn_commit</code></td><td>equivalence to L0's <code>NoWWConflict</code> is obligation OB-3</td></tr>
+  <tr><td><code>TLPrepare</code> (conflict-check, freeze; externally invisible at L0)</td><td><code>__wt_txn_prepare</code> (src/txn/txn.c:2575)</td><td>no prepare/durable timestamps until L3; recovery resolution of prepared txns is L3</td></tr>
+  <tr><td><code>ClaimExclusivity</code> / <code>NoClaimOverlap</code>; writes frozen after prepare</td><td>write locks held by a prepared transaction until commit/rollback (src/txn/txn.c:1941 comment)</td><td>lock blocking is modeled as guarded disablement, not waiting</td></tr>
+  <tr><td><code>TLPreparedCommit</code> (unconditional)</td><td>commit of a <code>WT_TXN_PREPARED</code> transaction</td><td>safety carried by invariant <code>PreparedSafe</code></td></tr>
+</table>
+
+<h2>L2 <code>HSPages</code> — history store / pages</h2>
+<p class="todo">Not started.</p>
+
+<h2>L3 <code>CkptDisk</code> — checkpoint / disk / crash</h2>
+<p class="todo">Not started.</p>
+</body>
+</html>

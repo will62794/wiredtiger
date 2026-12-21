@@ -1,0 +1,229 @@
+------------------------------- MODULE ATxn -------------------------------
+(***************************************************************************)
+(* L0 `ATxn` -- abstract specification of WiredTiger's external            *)
+(* transactional key-value API.                                            *)
+(*                                                                         *)
+(* Semantics: a timestamp-ordered commit log with snapshot-isolation       *)
+(* reads.  Every commit consumes a fresh commit timestamp; every           *)
+(* transaction reads a snapshot fixed at Begin.  No crash, no disk, no     *)
+(* cache: durability enters via the concrete layers (formal/README.md).    *)
+(*                                                                         *)
+(* Refinement: TxnLayer (L1, formal/specs/TxnLayer.tla) refines this       *)
+(* module; the shared variables below are the refinement image of L1       *)
+(* state.                                                                  *)
+(***************************************************************************)
+EXTENDS TLAPS, Integers, FiniteSets
+
+CONSTANTS Key,      (* set of keys *)
+          Value,    (* set of storable values *)
+          Txn,      (* set of transaction identifiers *)
+          MaxTs     (* upper bound on timestamps; bounds Ts for TLC runs *)
+
+CONSTANT NoVal      (* marker: no version / no buffered write *)
+ASSUME NoValNotAValue == NoVal \notin Value
+ASSUME MaxTsIsNat == MaxTs \in Nat
+ASSUME TxnIsFinite == IsFiniteSet(Txn)
+
+Ts == 0 .. MaxTs    (* timestamp domain; 0 is reserved: no commit at ts 0 *)
+
+(***************************************************************************)
+(* State:                                                                  *)
+(*   version[k][s] -- value committed at timestamp s (NoVal if none)       *)
+(*   txnStatus[t]  -- idle | active | committed | aborted                  *)
+(*   writes[t][k]  -- buffered write inside a transaction (NoVal if none)  *)
+(*   readTs[t]     -- snapshot timestamp fixed at Begin                    *)
+(*   commitTs[t]   -- commit timestamp of t (0 if not committed)           *)
+(*   now           -- greatest commit timestamp assigned so far            *)
+(***************************************************************************)
+VARIABLES version, txnStatus, writes, readTs, commitTs, now
+
+vars == <<version, txnStatus, writes, readTs, commitTs, now>>
+
+(* Stated pointwise with disjunctive value typing (not function-set or
+   set-union membership): the membership/union forms send the backends into
+   matching loops; every conjunct here is application-level. *)
+IsVal(v) == v \in Value \/ v = NoVal
+
+TypeOK ==
+  /\ \A k \in Key, s \in Ts : IsVal(version[k][s])
+  /\ \A t \in Txn : txnStatus[t] \in {"idle", "active", "committed", "aborted"}
+  /\ \A t \in Txn, k \in Key : IsVal(writes[t][k])
+  /\ \A t \in Txn : readTs[t] \in Ts
+  /\ \A t \in Txn : commitTs[t] \in Ts
+  /\ now \in Ts
+
+(* Pointwise: no function literals; the backends discharge the conjuncts
+   directly. *)
+Init ==
+  /\ \A k \in Key, s \in Ts : version[k][s] = NoVal
+  /\ \A t \in Txn : txnStatus[t] = "idle"
+  /\ \A t \in Txn, k \in Key : writes[t][k] = NoVal
+  /\ \A t \in Txn : readTs[t] = 0
+  /\ \A t \in Txn : commitTs[t] = 0
+  /\ now = 0
+
+WrittenKeys(t) == {k \in Key : writes[t][k] # NoVal}
+
+(* Latest version of k with timestamp <= r.  The chosen timestamp is unique
+   (the maximum), so this is a well-defined function of the state. *)
+LatestVersionTs(k, r) ==
+  CHOOSE s \in Ts :
+    /\ version[k][s] # NoVal
+    /\ s <= r
+    /\ \A u \in Ts : (version[k][u] # NoVal /\ u <= r) => u <= s
+
+(* The value a read of k in a transaction reading snapshot r returns: the
+   transaction's own buffered write wins, else the latest committed version
+   at or below r. *)
+SnapVal(k, r, t) ==
+  IF writes[t][k] # NoVal
+  THEN writes[t][k]
+  ELSE IF \E s \in Ts : version[k][s] # NoVal /\ s <= r
+       THEN version[k][LatestVersionTs(k, r)]
+       ELSE NoVal
+
+(* Begin fixes the transaction's snapshot at some r <= now.  The abstract
+   API permits any prefix timestamp; the concrete layer (TxnLayer) always
+   chooses r = stable, which is why Begin is nondeterministic here. *)
+BeginAt(t, r) ==
+  /\ txnStatus[t] = "idle"
+  /\ r <= now
+  /\ txnStatus' = [txnStatus EXCEPT ![t] = "active"]
+  /\ readTs'    = [readTs EXCEPT ![t] = r]
+  /\ writes'    = [writes EXCEPT ![t] = [k \in Key |-> NoVal]]
+  /\ UNCHANGED <<version, commitTs, now>>
+
+Begin(t) == \E r \in Ts : BeginAt(t, r)
+
+Write(t, k, v) ==
+  /\ txnStatus[t] = "active"
+  /\ v \in Value
+  /\ writes' = [writes EXCEPT ![t][k] = v]
+  /\ UNCHANGED <<version, txnStatus, readTs, commitTs, now>>
+
+(* First-committer-wins on write-write conflicts: no key written by t may
+   have gained a version outside t's snapshot, i.e. at ts > readTs[t]. *)
+NoWWConflict(t) ==
+  \A k \in WrittenKeys(t) : \A s \in Ts : version[k][s] # NoVal => s <= readTs[t]
+
+CommitAt(t, c) ==
+  /\ txnStatus[t] = "active"
+  /\ NoWWConflict(t)
+  /\ c > now
+  /\ commitTs'  = [commitTs EXCEPT ![t] = c]
+  /\ now'       = c
+  (* stated pointwise: the lambda-with-IF form sends the SMT backend into
+     matching loops *)
+  /\ \A k \in Key :
+       version'[k] = IF k \in WrittenKeys(t)
+                     THEN [version[k] EXCEPT ![c] = writes[t][k]]
+                     ELSE version[k]
+  /\ txnStatus' = [txnStatus EXCEPT ![t] = "committed"]
+  /\ writes'    = [writes EXCEPT ![t] = [k \in Key |-> NoVal]]
+  /\ UNCHANGED <<readTs>>
+
+Commit(t) == \E c \in Ts : CommitAt(t, c)
+
+Abort(t) ==
+  /\ txnStatus[t] = "active"
+  /\ txnStatus' = [txnStatus EXCEPT ![t] = "aborted"]
+  /\ writes'    = [writes EXCEPT ![t] = [k \in Key |-> NoVal]]
+  /\ UNCHANGED <<version, readTs, commitTs, now>>
+
+(* A read is an observable stuttering step: it constrains v to the value the
+   snapshot semantics dictate.  Refinement of Read is where the concrete
+   layers discharge their visibility arguments. *)
+Read(t, k, v) ==
+  /\ txnStatus[t] = "active"
+  /\ v = SnapVal(k, readTs[t], t)
+  /\ UNCHANGED vars
+
+Next ==
+  \E t \in Txn :
+    \/ Begin(t)
+    \/ \E k \in Key, v \in Value : Write(t, k, v)
+    \/ Commit(t)
+    \/ Abort(t)
+    \/ \E k \in Key, v \in Value \cup {NoVal} : Read(t, k, v)
+
+Spec == Init /\ [][Next]_vars
+
+(***************************************************************************)
+(* Safety properties.                                                      *)
+(***************************************************************************)
+
+(* Commit timestamps are unique. *)
+UniqueCommits ==
+  \A t1, t2 \in Txn :
+    (commitTs[t1] # 0 /\ commitTs[t2] # 0 /\ commitTs[t1] = commitTs[t2]) => t1 = t2
+
+(* A committed transaction's timestamp never exceeds `now`. *)
+CommitsLeNow == \A t \in Txn : commitTs[t] # 0 => commitTs[t] <= now
+
+(* Every version is a committed value at a timestamp <= now. *)
+VersionsAreCommits ==
+  \A k \in Key, s \in Ts :
+    version[k][s] # NoVal =>
+      /\ s <= now
+      /\ \E t \in Txn : txnStatus[t] = "committed" /\ commitTs[t] = s
+
+ATxnOK == TypeOK /\ UniqueCommits /\ CommitsLeNow /\ VersionsAreCommits
+
+(***************************************************************************)
+(* Proofs (TLAPS).                                                         *)
+(***************************************************************************)
+
+THEOREM InitTypeOK == Init => TypeOK
+  BY SMTT(60) DEF Init, TypeOK
+
+LEMMA BeginAtPresTypeOK == \A t \in Txn, r \in Ts : TypeOK /\ BeginAt(t, r) => TypeOK'
+  BY DEF TypeOK, IsVal, BeginAt
+
+(* With the fully pointwise encodings of Init/TypeOK/CommitAt, zenon
+   discharges the CommitAt preservation lemmas monolithically. *)
+LEMMA CommitAtPresTypeOK == \A t \in Txn, c \in Ts : TypeOK /\ CommitAt(t, c) => TypeOK'
+  BY DEF TypeOK, CommitAt, WrittenKeys, NoWWConflict
+
+LEMMA TypeOKStep == TypeOK /\ Next => TypeOK'
+<1>. QED
+  BY BeginAtPresTypeOK, CommitAtPresTypeOK DEF Next, TypeOK, Begin, Commit
+
+LEMMA InitUnique == Init => UniqueCommits
+  BY DEF Init, UniqueCommits
+
+LEMMA CommitAtPresUnique ==
+  \A t \in Txn, c \in Ts :
+    UniqueCommits /\ CommitsLeNow /\ CommitAt(t, c) => UniqueCommits'
+  BY DEF UniqueCommits, CommitsLeNow, CommitAt, WrittenKeys, NoWWConflict
+
+LEMMA InitCommitsLeNow == Init => CommitsLeNow
+  BY DEF Init, CommitsLeNow
+
+LEMMA CommitAtPresCommitsLeNow ==
+  \A t \in Txn, c \in Ts : CommitsLeNow /\ CommitAt(t, c) => CommitsLeNow'
+  BY DEF CommitsLeNow, CommitAt, WrittenKeys, NoWWConflict
+
+LEMMA InitVersions == Init => VersionsAreCommits
+  BY DEF Init, VersionsAreCommits
+
+LEMMA CommitAtPresVersions ==
+  \A t \in Txn, c \in Ts :
+    TypeOK /\ VersionsAreCommits /\ CommitsLeNow /\ CommitAt(t, c) => VersionsAreCommits'
+  BY DEF VersionsAreCommits, CommitsLeNow, CommitAt, WrittenKeys, NoWWConflict
+
+(* Step-level invariance for the full L0 invariant. *)
+THEOREM ATxnOKStep == ATxnOK /\ Next => ATxnOK'
+  BY SMTT(60) DEF ATxnOK, Next, TypeOK, UniqueCommits, CommitsLeNow,
+            VersionsAreCommits, BeginAt, CommitAt, WrittenKeys, NoWWConflict,
+            SnapVal, Read, Write, Abort, Begin, Commit
+
+THEOREM InitATxnOK == Init => ATxnOK
+  BY InitTypeOK, InitUnique, InitCommitsLeNow, InitVersions DEF ATxnOK
+
+(* Safety: the L0 invariant holds along all behaviors. *)
+THEOREM Safety == Spec => []ATxnOK
+<1>1. Init => ATxnOK BY InitATxnOK
+<1>2. ATxnOK /\ [Next]_vars => ATxnOK'
+  BY ATxnOKStep DEF ATxnOK, Next, vars
+<1>3. QED BY <1>1, <1>2, PTL DEF Spec, Init, Next, ATxnOK
+=============================================================================

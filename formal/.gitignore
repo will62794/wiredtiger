@@ -1,0 +1,5 @@
+.tlacache/
+*.tlaps/
+specs/.tlacache/
+specs/*_TTrace_*.tla
+*TTrace*
