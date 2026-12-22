@@ -65,7 +65,7 @@ be designed with that rendering in mind from the start.
 ## Milestones
 
 1. `ATxn.tla`: L0 spec + safety properties; TLAPS-checked. — **spec complete;
-   parses; TLC sanity clean; 27/36 TLAPS obligations proved** (see Proof
+   parses; TLC sanity clean; 29/36 TLAPS obligations proved** (see Proof
    status below).
 2. `TxnLayer.tla`: L1 spec incl. prepared transactions; abstraction relation;
    prove `TxnLayer ⇒ ATxn`. — **spec complete; parses; TLC sanity clean;
@@ -82,10 +82,29 @@ be designed with that rendering in mind from the start.
   `backends/bin/z3`) strips that option and is required for anything to prove.
 - Working proof idioms: `EXTENDS TLAPS`; `BY SMTT(seconds)` / default zenon /
   `PTL` for temporal QEDs (fast internal PTL prover, no Isabelle needed).
-- ATxn (`formal/specs/ATxn.tla`): 27/36 obligations TLAPS-checked. The nine
-  open obligations are the four `CommitAt` preservation lemmas and their
-  three downstream consumers (`ATxnOKStep`, `InitATxnOK`, `Safety`),
-  listed in the file.
+- ATxn (`formal/specs/ATxn.tla`): 29/36 obligations TLAPS-checked after the
+  pointwise-action rewrite (no EXCEPT: tlapm's SMT encoding of `FunExcept`
+  is guarded by unreachable `FunDom` memberships — the rewrite states every
+  function update pointwise with disequality guards, plus a TLC-only
+  function-literal constructor so TLC can still build states). Proved:
+  `BeginAtPresTypeOK`, `CommitAtPresTypeOK`, all Init lemmas, `InitATxnOK`.
+- **Where the wall is (exhaustively characterized):** the remaining
+  obligations — the three `CommitAt` preservation lemmas over
+  `UniqueCommits`/`CommitsLeNow`/`VersionsAreCommits`, `ATxnOKStep`,
+  `Safety`, and TxnLayer's OB-1 init lemmas — all require instantiating a
+  *quantified hypothesis that reached the obligation through a definition
+  (DEF) or module ASSUME*. This build instantiates quantified facts only
+  when they arrive as **proven-lemma facts**; ASSUME facts work in BY only
+  when atomic; DEF-hypothesis facts instantiate only when their instances
+  are already anchored in the goal. An inductive-invariant proof
+  inherently needs hypothesis instantiation, so these obligations are
+  blocked on the backend, not on the mathematics or the encoding: the
+  inline-chain workaround (projection lemma + inline update equations) was
+  implemented and still fails at the same point. Minimal repros: T25/T26/T27
+  (quantified-fact instantiation), T20/T21c (DEF-hypothesis), T13
+  (nested-ASSUME drop). Upgrading tlapm (or repairing its SMT/zenon
+  fact-flow) is the unblock for the rest of the chain; the spec encodings
+  to pair with it are already in place.
 - TxnLayer (`formal/specs/TxnLayer.tla`): 31/32 obligations TLAPS-checked,
   including the entire step correspondence (OB-2, OB-3, OB-5): `TLInit ⇒ Init`,
   `TLCommit/TLPreparedCommit ⇒ Commit` (via `SnapshotExact`/`PreparedSafe`),

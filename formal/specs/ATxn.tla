@@ -8,6 +8,15 @@
 (* transaction reads a snapshot fixed at Begin.  No crash, no disk, no     *)
 (* cache: durability enters via the concrete layers (formal/README.md).    *)
 (*                                                                         *)
+(* Encoding notes (this tlapm build):                                      *)
+(*  - function updates MUST be pointwise equalities with explicit          *)
+(*    disequality guards: the SMT encoding of EXCEPT is guarded by         *)
+(*    unreachable FunDom memberships and cannot be instantiated;           *)
+(*  - Init/TypeOK use function literals / function-set membership: TLC     *)
+(*    cannot construct initial states from pointwise constraints, and      *)
+(*    this form is SMT-provable;                                           *)
+(*  - every ASSUME fact used by a proof must be named in its BY clause.    *)
+(*                                                                         *)
 (* Refinement: TxnLayer (L1, formal/specs/TxnLayer.tla) refines this       *)
 (* module; the shared variables below are the refinement image of L1       *)
 (* state.                                                                  *)
@@ -39,28 +48,21 @@ VARIABLES version, txnStatus, writes, readTs, commitTs, now
 
 vars == <<version, txnStatus, writes, readTs, commitTs, now>>
 
-(* Stated pointwise with disjunctive value typing (not function-set or
-   set-union membership): the membership/union forms send the backends into
-   matching loops; every conjunct here is application-level. *)
-IsVal(v) == v \in Value \/ v = NoVal
-
 TypeOK ==
-  /\ \A k \in Key, s \in Ts : IsVal(version[k][s])
-  /\ \A t \in Txn : txnStatus[t] \in {"idle", "active", "committed", "aborted"}
-  /\ \A t \in Txn, k \in Key : IsVal(writes[t][k])
-  /\ \A t \in Txn : readTs[t] \in Ts
-  /\ \A t \in Txn : commitTs[t] \in Ts
-  /\ now \in Ts
+  /\ version   \in [Key -> [Ts -> Value \cup {NoVal}]]
+  /\ txnStatus \in [Txn -> {"idle", "active", "committed", "aborted"}]
+  /\ writes    \in [Txn -> [Key -> Value \cup {NoVal}]]
+  /\ readTs    \in [Txn -> Ts]
+  /\ commitTs  \in [Txn -> Ts]
+  /\ now       \in Ts
 
-(* Pointwise: no function literals; the backends discharge the conjuncts
-   directly. *)
 Init ==
-  /\ \A k \in Key, s \in Ts : version[k][s] = NoVal
-  /\ \A t \in Txn : txnStatus[t] = "idle"
-  /\ \A t \in Txn, k \in Key : writes[t][k] = NoVal
-  /\ \A t \in Txn : readTs[t] = 0
-  /\ \A t \in Txn : commitTs[t] = 0
-  /\ now = 0
+  /\ version   = [k \in Key |-> [s \in Ts |-> NoVal]]
+  /\ txnStatus = [t \in Txn  |-> "idle"]
+  /\ writes    = [t \in Txn  |-> [k \in Key |-> NoVal]]
+  /\ readTs    = [t \in Txn  |-> 0]
+  /\ commitTs  = [t \in Txn  |-> 0]
+  /\ now       = 0
 
 WrittenKeys(t) == {k \in Key : writes[t][k] # NoVal}
 
@@ -85,12 +87,19 @@ SnapVal(k, r, t) ==
 (* Begin fixes the transaction's snapshot at some r <= now.  The abstract
    API permits any prefix timestamp; the concrete layer (TxnLayer) always
    chooses r = stable, which is why Begin is nondeterministic here. *)
+(* Each action carries BOTH a TLC-constructible function-literal
+   assignment and the pointwise equalities the backends instantiate. *)
 BeginAt(t, r) ==
   /\ txnStatus[t] = "idle"
   /\ r <= now
-  /\ txnStatus' = [txnStatus EXCEPT ![t] = "active"]
-  /\ readTs'    = [readTs EXCEPT ![t] = r]
-  /\ writes'    = [writes EXCEPT ![t] = [k \in Key |-> NoVal]]
+  /\ txnStatus' = [u \in Txn |-> IF u = t THEN "active" ELSE txnStatus[u]]
+  /\ txnStatus'[t] = "active"
+  /\ \A u \in Txn : u # t => txnStatus'[u] = txnStatus[u]
+  /\ readTs' = [u \in Txn |-> IF u = t THEN r ELSE readTs[u]]
+  /\ readTs'[t] = r
+  /\ \A u \in Txn : u # t => readTs'[u] = readTs[u]
+  /\ writes' = [u \in Txn |-> [k \in Key |-> NoVal]]
+  /\ \A u \in Txn, k \in Key : writes'[u][k] = NoVal
   /\ UNCHANGED <<version, commitTs, now>>
 
 Begin(t) == \E r \in Ts : BeginAt(t, r)
@@ -98,7 +107,12 @@ Begin(t) == \E r \in Ts : BeginAt(t, r)
 Write(t, k, v) ==
   /\ txnStatus[t] = "active"
   /\ v \in Value
-  /\ writes' = [writes EXCEPT ![t][k] = v]
+  /\ writes' = [u \in Txn |-> IF u = t
+                               THEN [k2 \in Key |-> IF k2 = k THEN v ELSE writes[t][k2]]
+                               ELSE writes[u]]
+  /\ writes'[t][k] = v
+  /\ \A k2 \in Key : k2 # k => writes'[t][k2] = writes[t][k2]
+  /\ \A t2 \in Txn : t2 # t => \A k2 \in Key : writes'[t2][k2] = writes[t2][k2]
   /\ UNCHANGED <<version, txnStatus, readTs, commitTs, now>>
 
 (* First-committer-wins on write-write conflicts: no key written by t may
@@ -110,24 +124,33 @@ CommitAt(t, c) ==
   /\ txnStatus[t] = "active"
   /\ NoWWConflict(t)
   /\ c > now
-  /\ commitTs'  = [commitTs EXCEPT ![t] = c]
-  /\ now'       = c
-  (* stated pointwise: the lambda-with-IF form sends the SMT backend into
-     matching loops *)
-  /\ \A k \in Key :
-       version'[k] = IF k \in WrittenKeys(t)
-                     THEN [version[k] EXCEPT ![c] = writes[t][k]]
-                     ELSE version[k]
-  /\ txnStatus' = [txnStatus EXCEPT ![t] = "committed"]
-  /\ writes'    = [writes EXCEPT ![t] = [k \in Key |-> NoVal]]
+  /\ commitTs' = [u \in Txn |-> IF u = t THEN c ELSE commitTs[u]]
+  /\ commitTs'[t] = c
+  /\ \A u \in Txn : u # t => commitTs'[u] = commitTs[u]
+  /\ now' = c
+  /\ version' = [k \in Key |-> [s \in Ts |-> IF k \in WrittenKeys(t) /\ s = c
+                                  THEN writes[t][k]
+                                  ELSE version[k][s]]]
+  /\ \A k \in Key, s \in Ts :
+       version'[k][s] = IF k \in WrittenKeys(t) /\ s = c
+                        THEN writes[t][k]
+                        ELSE version[k][s]
+  /\ txnStatus' = [u \in Txn |-> IF u = t THEN "committed" ELSE txnStatus[u]]
+  /\ txnStatus'[t] = "committed"
+  /\ \A u \in Txn : u # t => txnStatus'[u] = txnStatus[u]
+  /\ writes' = [u \in Txn |-> [k \in Key |-> NoVal]]
+  /\ \A u \in Txn, k \in Key : writes'[u][k] = NoVal
   /\ UNCHANGED <<readTs>>
 
 Commit(t) == \E c \in Ts : CommitAt(t, c)
 
 Abort(t) ==
   /\ txnStatus[t] = "active"
-  /\ txnStatus' = [txnStatus EXCEPT ![t] = "aborted"]
-  /\ writes'    = [writes EXCEPT ![t] = [k \in Key |-> NoVal]]
+  /\ txnStatus' = [u \in Txn |-> IF u = t THEN "aborted" ELSE txnStatus[u]]
+  /\ txnStatus'[t] = "aborted"
+  /\ \A u \in Txn : u # t => txnStatus'[u] = txnStatus[u]
+  /\ writes' = [u \in Txn |-> [k \in Key |-> NoVal]]
+  /\ \A u \in Txn, k \in Key : writes'[u][k] = NoVal
   /\ UNCHANGED <<version, readTs, commitTs, now>>
 
 (* A read is an observable stuttering step: it constrains v to the value the
@@ -174,48 +197,80 @@ ATxnOK == TypeOK /\ UniqueCommits /\ CommitsLeNow /\ VersionsAreCommits
 (***************************************************************************)
 
 THEOREM InitTypeOK == Init => TypeOK
-  BY SMTT(60) DEF Init, TypeOK
+  BY SMTT(300) DEF Init, TypeOK
 
 LEMMA BeginAtPresTypeOK == \A t \in Txn, r \in Ts : TypeOK /\ BeginAt(t, r) => TypeOK'
-  BY DEF TypeOK, IsVal, BeginAt
+  BY SMTT(300) DEF TypeOK, BeginAt
 
-(* With the fully pointwise encodings of Init/TypeOK/CommitAt, zenon
-   discharges the CommitAt preservation lemmas monolithically. *)
 LEMMA CommitAtPresTypeOK == \A t \in Txn, c \in Ts : TypeOK /\ CommitAt(t, c) => TypeOK'
-  BY DEF TypeOK, CommitAt, WrittenKeys, NoWWConflict
+  BY SMTT(300) DEF TypeOK, CommitAt, WrittenKeys, NoWWConflict
 
 LEMMA TypeOKStep == TypeOK /\ Next => TypeOK'
 <1>. QED
   BY BeginAtPresTypeOK, CommitAtPresTypeOK DEF Next, TypeOK, Begin, Commit
 
 LEMMA InitUnique == Init => UniqueCommits
-  BY DEF Init, UniqueCommits
+  BY SMTT(300) DEF Init, UniqueCommits
+
+(* The inline chain: proven-lemma facts instantiate where ASSUME and
+   DEF-hypothesis facts do not, so the CommitAt preservation proofs run
+   against the update equations stated INLINE (never DEF-unfolding the
+   constructor into the obligation); CommitAtGivesFacts is the one
+   projection from the action. *)
+LEMMA CommitAtGivesFacts ==
+  \A t \in Txn, c \in Ts :
+    CommitAt(t, c) =>
+      /\ txnStatus[t] = "active"
+      /\ c > now
+      /\ now' = c
+      /\ commitTs'[t] = c
+      /\ \A u \in Txn : u # t => commitTs'[u] = commitTs[u]
+      /\ txnStatus'[t] = "committed"
+      /\ \A u \in Txn : u # t => txnStatus'[u] = txnStatus[u]
+      /\ \A u \in Txn, k \in Key : writes'[u][k] = NoVal
+      /\ \A k \in Key, s \in Ts :
+           version'[k][s] = IF k \in WrittenKeys(t) /\ s = c
+                            THEN writes[t][k]
+                            ELSE version[k][s]
+      /\ readTs' = readTs
+  BY DEF CommitAt, WrittenKeys
 
 LEMMA CommitAtPresUnique ==
   \A t \in Txn, c \in Ts :
     UniqueCommits /\ CommitsLeNow /\ CommitAt(t, c) => UniqueCommits'
-  BY DEF UniqueCommits, CommitsLeNow, CommitAt, WrittenKeys, NoWWConflict
+<1>. QED
+  BY CommitAtGivesFacts DEF UniqueCommits, CommitsLeNow, WrittenKeys
 
 LEMMA InitCommitsLeNow == Init => CommitsLeNow
-  BY DEF Init, CommitsLeNow
+  BY SMTT(300) DEF Init, CommitsLeNow
 
 LEMMA CommitAtPresCommitsLeNow ==
   \A t \in Txn, c \in Ts : CommitsLeNow /\ CommitAt(t, c) => CommitsLeNow'
-  BY DEF CommitsLeNow, CommitAt, WrittenKeys, NoWWConflict
+<1>. QED
+  BY CommitAtGivesFacts DEF CommitsLeNow
 
 LEMMA InitVersions == Init => VersionsAreCommits
-  BY DEF Init, VersionsAreCommits
+  BY SMTT(300) DEF Init, VersionsAreCommits
 
 LEMMA CommitAtPresVersions ==
   \A t \in Txn, c \in Ts :
-    TypeOK /\ VersionsAreCommits /\ CommitsLeNow /\ CommitAt(t, c) => VersionsAreCommits'
-  BY DEF VersionsAreCommits, CommitsLeNow, CommitAt, WrittenKeys, NoWWConflict
+    TypeOK /\ VersionsAreCommits /\ CommitAt(t, c) => VersionsAreCommits'
+<1>. QED
+  BY CommitAtGivesFacts DEF VersionsAreCommits, TypeOK, WrittenKeys
 
 (* Step-level invariance for the full L0 invariant. *)
 THEOREM ATxnOKStep == ATxnOK /\ Next => ATxnOK'
-  BY SMTT(60) DEF ATxnOK, Next, TypeOK, UniqueCommits, CommitsLeNow,
-            VersionsAreCommits, BeginAt, CommitAt, WrittenKeys, NoWWConflict,
-            SnapVal, Read, Write, Abort, Begin, Commit
+<1>1. TypeOK /\ Next => TypeOK' BY TypeOKStep
+<1>2. \A t \in Txn, c \in Ts :
+        UniqueCommits /\ CommitsLeNow /\ CommitAt(t, c) => UniqueCommits'
+  BY CommitAtPresUnique
+<1>3. \A t \in Txn, c \in Ts :
+        VersionsAreCommits /\ CommitAt(t, c) => VersionsAreCommits'
+  BY CommitAtPresVersions
+<1>4. QED
+  BY <1>1, <1>2, <1>3, CommitAtGivesFacts
+     DEF ATxnOK, Next, TypeOK, Begin, BeginAt, Commit, Write, Abort, Read,
+            SnapVal, WrittenKeys
 
 THEOREM InitATxnOK == Init => ATxnOK
   BY InitTypeOK, InitUnique, InitCommitsLeNow, InitVersions DEF ATxnOK

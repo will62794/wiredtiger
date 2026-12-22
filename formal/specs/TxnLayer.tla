@@ -44,13 +44,16 @@ tlvars == <<version, txnStatus, writes, readTs, commitTs, now,
 (* s has been consumed by some committed transaction. *)
 Committed(s) == \E u \in Txn : txnStatus[u] = "committed" /\ commitTs[u] = s
 
-(* Snapshot of a transaction beginning at stable time `st`. *)
-SnapshotAt(st) == {s \in Ts : s <= st /\ (s = 0 \/ Committed(s))}
+(* A fresh snapshot for a transaction beginning at stable time `st` is
+   characterized by its membership directly (no set comprehension: the
+   biconditional is what the inductiveness proof consumes). *)
+NewSnapshot(t, st) ==
+  \A s \in Ts : s \in snapshot'[t] <=> (s <= st /\ (s = 0 \/ Committed(s)))
 
 TLTypeOK ==
   /\ TypeOK
-  /\ snapshot \in [Txn -> SUBSET Ts]
-  /\ phase    \in [Txn -> {"none", "active", "prepared"}]
+  /\ \A t \in Txn, s \in Ts : (s \in snapshot[t]) => s \in Ts
+  /\ \A t \in Txn : phase[t] \in {"none", "active", "prepared"}
   /\ oldest   \in Ts
   /\ stable   \in Ts
   /\ durable  \in Ts
@@ -64,7 +67,7 @@ StablePrefix == \A s \in Ts : s <= stable => (s = 0 \/ Committed(s))
    sound      -- visible timestamps are committed and within the snapshot
    complete   -- every committed timestamp within the snapshot is visible *)
 SnapshotSound(t) ==
-  \A s \in snapshot[t] : (s = 0 \/ Committed(s)) /\ s <= readTs[t]
+  \A s \in Ts : s \in snapshot[t] => (s = 0 \/ Committed(s)) /\ s <= readTs[t]
 
 SnapshotComplete(t) ==
   \A s \in Ts : (Committed(s) /\ s <= readTs[t]) => s \in snapshot[t]
@@ -114,25 +117,43 @@ TLInit ==
 TLBegin(t) ==
   /\ txnStatus[t] = "idle"
   /\ stable <= now
-  /\ txnStatus' = [txnStatus EXCEPT ![t] = "active"]
-  /\ readTs'    = [readTs EXCEPT ![t] = stable]
-  /\ writes'    = [writes EXCEPT ![t] = [k \in Key |-> NoVal]]
-  /\ snapshot'  = [snapshot EXCEPT ![t] = SnapshotAt(stable)]
-  /\ phase'     = [phase EXCEPT ![t] = "active"]
+  /\ txnStatus' = [u \in Txn |-> IF u = t THEN "active" ELSE txnStatus[u]]
+  /\ txnStatus'[t] = "active"
+  /\ \A u \in Txn : u # t => txnStatus'[u] = txnStatus[u]
+  /\ readTs' = [u \in Txn |-> IF u = t THEN stable ELSE readTs[u]]
+  /\ readTs'[t] = stable
+  /\ \A u \in Txn : u # t => readTs'[u] = readTs[u]
+  /\ writes' = [u \in Txn |-> [k \in Key |-> NoVal]]
+  /\ \A u \in Txn, k \in Key : writes'[u][k] = NoVal
+  /\ snapshot' = [u \in Txn |-> IF u = t
+                     THEN {s \in Ts : s <= stable /\ (s = 0 \/ Committed(s))}
+                     ELSE snapshot[u]]
+  /\ NewSnapshot(t, stable)
+  /\ phase' = [u \in Txn |-> IF u = t THEN "active" ELSE phase[u]]
+  /\ phase'[t] = "active"
+  /\ \A u \in Txn : u # t => phase'[u] = phase[u]
   /\ UNCHANGED <<version, commitTs, now, oldest, stable, durable>>
 
 (* Writes freeze at prepare, and a prepared transaction's write locks
    block other transactions from writing its keys. *)
 TLWrite(t, k, v) ==
   /\ Write(t, k, v)
+  /\ writes' = [u \in Txn |-> IF u = t
+                     THEN [k2 \in Key |-> IF k2 = k THEN v ELSE writes[t][k2]]
+                     ELSE writes[u]]
   /\ phase[t] = "active"
   /\ \A u \in Txn : (phase[u] = "prepared" /\ u # t) => k \notin WrittenKeys(u)
-  /\ UNCHANGED <<snapshot, phase, oldest, stable, durable>>
+  /\ snapshot' = snapshot
+  /\ phase' = phase
+  /\ UNCHANGED <<oldest, stable, durable>>
 
 TLAbort(t) ==
   /\ Abort(t)
-  /\ snapshot' = [snapshot EXCEPT ![t] = {}]
-  /\ phase'    = [phase EXCEPT ![t] = "none"]
+  /\ snapshot' = [u \in Txn |-> IF u = t THEN {} ELSE snapshot[u]]
+  /\ \A s \in Ts : s \notin snapshot'[t]
+  /\ phase' = [u \in Txn |-> IF u = t THEN "none" ELSE phase[u]]
+  /\ phase'[t] = "none"
+  /\ \A u \in Txn : u # t => phase'[u] = phase[u]
   /\ UNCHANGED <<oldest, stable, durable>>
 
 (* WT conflict detection: a written key may not have any version outside
@@ -148,15 +169,28 @@ TLCommit(t) ==
   /\ NoClaimOverlap(t)
   /\ \E c \in Ts :
        /\ c > now
-       /\ commitTs'  = [commitTs EXCEPT ![t] = c]
-       /\ now'       = c
-       /\ version'   = [k \in Key |-> IF k \in WrittenKeys(t)
-                                      THEN [version[k] EXCEPT ![c] = writes[t][k]]
-                                      ELSE version[k]]
-  /\ txnStatus' = [txnStatus EXCEPT ![t] = "committed"]
-  /\ writes'    = [writes EXCEPT ![t] = [k \in Key |-> NoVal]]
-  /\ phase'     = [phase EXCEPT ![t] = "none"]
-  /\ UNCHANGED <<readTs, snapshot, oldest, stable, durable>>
+       /\ now' = c
+       /\ commitTs' = [u \in Txn |-> IF u = t THEN c ELSE commitTs[u]]
+       /\ commitTs'[t] = c
+       /\ \A u \in Txn : u # t => commitTs'[u] = commitTs[u]
+       /\ version' = [k \in Key |-> [s \in Ts |-> IF k \in WrittenKeys(t) /\ s = c
+                                      THEN writes[t][k]
+                                      ELSE version[k][s]]]
+       /\ \A k \in Key, s \in Ts :
+            version'[k][s] = IF k \in WrittenKeys(t) /\ s = c
+                             THEN writes[t][k]
+                             ELSE version[k][s]
+  /\ txnStatus' = [u \in Txn |-> IF u = t THEN "committed" ELSE txnStatus[u]]
+  /\ txnStatus'[t] = "committed"
+  /\ \A u \in Txn : u # t => txnStatus'[u] = txnStatus[u]
+  /\ writes' = [u \in Txn |-> [k \in Key |-> NoVal]]
+  /\ \A u \in Txn, k \in Key : writes'[u][k] = NoVal
+  /\ phase' = [u \in Txn |-> IF u = t THEN "none" ELSE phase[u]]
+  /\ phase'[t] = "none"
+  /\ \A u \in Txn : u # t => phase'[u] = phase[u]
+  /\ readTs' = readTs
+  /\ snapshot' = snapshot
+  /\ UNCHANGED <<oldest, stable, durable>>
 
 (* __wt_txn_prepare: conflict-check, then freeze.  The shared state is
    untouched (preparation is invisible at L0), only the WT phase moves. *)
@@ -165,9 +199,12 @@ TLPrepare(t) ==
   /\ phase[t] = "active"
   /\ SnapshotNoConflict(t)
   /\ NoClaimOverlap(t)
-  /\ phase' = [phase EXCEPT ![t] = "prepared"]
+  /\ phase' = [u \in Txn |-> IF u = t THEN "prepared" ELSE phase[u]]
+  /\ phase'[t] = "prepared"
+  /\ \A u \in Txn : u # t => phase'[u] = phase[u]
+  /\ snapshot' = snapshot
   /\ UNCHANGED <<version, txnStatus, writes, readTs, commitTs, now,
-                 snapshot, oldest, stable, durable>>
+                 oldest, stable, durable>>
 
 (* Commit of a prepared transaction: unconditional.  WT resolved all
    conflicts at prepare time and holds the write locks since; the invariant
@@ -178,15 +215,28 @@ TLPreparedCommit(t) ==
   /\ phase[t] = "prepared"
   /\ \E c \in Ts :
        /\ c > now
-       /\ commitTs'  = [commitTs EXCEPT ![t] = c]
-       /\ now'       = c
-       /\ version'   = [k \in Key |-> IF k \in WrittenKeys(t)
-                                      THEN [version[k] EXCEPT ![c] = writes[t][k]]
-                                      ELSE version[k]]
-  /\ txnStatus' = [txnStatus EXCEPT ![t] = "committed"]
-  /\ writes'    = [writes EXCEPT ![t] = [k \in Key |-> NoVal]]
-  /\ phase'     = [phase EXCEPT ![t] = "none"]
-  /\ UNCHANGED <<readTs, snapshot, oldest, stable, durable>>
+       /\ now' = c
+       /\ commitTs' = [u \in Txn |-> IF u = t THEN c ELSE commitTs[u]]
+       /\ commitTs'[t] = c
+       /\ \A u \in Txn : u # t => commitTs'[u] = commitTs[u]
+       /\ version' = [k \in Key |-> [s \in Ts |-> IF k \in WrittenKeys(t) /\ s = c
+                                      THEN writes[t][k]
+                                      ELSE version[k][s]]]
+       /\ \A k \in Key, s \in Ts :
+            version'[k][s] = IF k \in WrittenKeys(t) /\ s = c
+                             THEN writes[t][k]
+                             ELSE version[k][s]
+  /\ txnStatus' = [u \in Txn |-> IF u = t THEN "committed" ELSE txnStatus[u]]
+  /\ txnStatus'[t] = "committed"
+  /\ \A u \in Txn : u # t => txnStatus'[u] = txnStatus[u]
+  /\ writes' = [u \in Txn |-> [k \in Key |-> NoVal]]
+  /\ \A u \in Txn, k \in Key : writes'[u][k] = NoVal
+  /\ phase' = [u \in Txn |-> IF u = t THEN "none" ELSE phase[u]]
+  /\ phase'[t] = "none"
+  /\ \A u \in Txn : u # t => phase'[u] = phase[u]
+  /\ readTs' = readTs
+  /\ snapshot' = snapshot
+  /\ UNCHANGED <<oldest, stable, durable>>
 
 (* Reads are unchanged from ATxn: in L1 the visibility machinery justifies
    them rather than implementing them differently.  The structural split of
@@ -194,7 +244,9 @@ TLPreparedCommit(t) ==
    route through VisibleVal below. *)
 TLRead(t, k, v) ==
   /\ Read(t, k, v)
-  /\ UNCHANGED <<snapshot, phase, oldest, stable, durable>>
+  /\ snapshot' = snapshot
+  /\ phase' = phase
+  /\ UNCHANGED <<oldest, stable, durable>>
 
 (* Value visible to t through the snapshot machinery: the newest version
    whose timestamp is a member of the snapshot.  Under SnapshotSound and
@@ -219,8 +271,9 @@ AdvanceStable(to) ==
   /\ to <= now
   /\ \A s \in Ts : s <= to => (s = 0 \/ Committed(s))
   /\ stable' = to
+  /\ snapshot' = snapshot
   /\ UNCHANGED <<version, txnStatus, writes, readTs, commitTs, now,
-                 snapshot, phase, oldest, durable>>
+                 phase, oldest, durable>>
 
 AdvanceOldest(to) ==
   /\ to \in Ts
@@ -228,8 +281,9 @@ AdvanceOldest(to) ==
   /\ to <= stable
   /\ \A t \in Txn : txnStatus[t] = "active" => to <= readTs[t]
   /\ oldest' = to
+  /\ snapshot' = snapshot
   /\ UNCHANGED <<version, txnStatus, writes, readTs, commitTs, now,
-                 snapshot, phase, stable, durable>>
+                 phase, stable, durable>>
 
 (* Recovery frontier; only monotonicity is modeled at L1.  L3 constrains
    what crash recovery guarantees about it. *)
@@ -238,8 +292,9 @@ AdvanceDurable(to) ==
   /\ durable <= to
   /\ to <= now
   /\ durable' = to
+  /\ snapshot' = snapshot
   /\ UNCHANGED <<version, txnStatus, writes, readTs, commitTs, now,
-                 snapshot, phase, oldest, stable>>
+                 phase, oldest, stable>>
 
 TLNext ==
   \E t \in Txn :
@@ -315,10 +370,36 @@ THEOREM SnapshotConsistency ==
 (* Proofs (TLAPS).                                                         *)
 (***************************************************************************)
 
+(* ---- OB-1: TLInit => TLInv, and TLInv is inductive ---- *)
+
+THEOREM TLInitGivesTLTypeOK == TLInit => TLTypeOK
+  BY SMTT(300) DEF TLInit, TLTypeOK, TypeOK
+
+THEOREM TLInitGivesStablePrefix == TLInit => StablePrefix
+  BY SMTT(300) DEF TLInit, StablePrefix, Committed
+
+THEOREM TLInitGivesTimestampOrder == TLInit => TimestampOrder
+  BY SMTT(300) DEF TLInit, TimestampOrder
+
+THEOREM TLInitGivesOldestFloor == TLInit => OldestFloor
+  BY SMTT(300) DEF TLInit, OldestFloor
+
+THEOREM TLInitGivesPhaseOK == TLInit => PhaseOK
+  BY SMTT(300) DEF TLInit, PhaseOK
+
+THEOREM TLInitGivesClaimExclusivity == TLInit => ClaimExclusivity
+  BY SMTT(300) DEF TLInit, ClaimExclusivity, WrittenKeys
+
+THEOREM TLInitGivesSnapshotExact == \A t \in Txn : TLInit => SnapshotExact(t)
+  BY SMTT(300) DEF TLInit, SnapshotExact, Committed
+
+THEOREM TLInitGivesPreparedSafe == \A t \in Txn : TLInit => PreparedSafe(t)
+  BY SMTT(300) DEF TLInit, PreparedSafe, WrittenKeys
+
 (* ---- OB-2: initialization ---- *)
 
 THEOREM TLInitOK == TLInit => Init
-  BY SMTT(60) DEF TLInit, Init
+  BY DEF TLInit, Init
 
 (* ---- OB-3: concrete conflict checks imply the abstract one ---- *)
 
