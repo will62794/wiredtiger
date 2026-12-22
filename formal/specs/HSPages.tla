@@ -69,6 +69,18 @@ TL2Prepare(t) == TLPrepare(t)
 TL2Commit(t) ==
   /\ \E c \in Ts :
        /\ TLCommit(t)
+       /\ commitTs'[t] = c
+       /\ \A u \in Txn : u # t => commitTs'[u] = commitTs[u]
+       /\ txnStatus[t] = "active"
+       /\ txnStatus'[t] = "committed"
+       /\ \A u \in Txn : u # t => txnStatus'[u] = txnStatus[u]
+       /\ \A u \in Txn, k \in Key : writes'[u][k] = NoVal
+       /\ now' = c
+       /\ \A k \in Key, s \in Ts :
+            version'[k][s] = IF k \in WrittenKeys(t) /\ s = c
+                             THEN writes[t][k]
+                             ELSE version[k][s]
+       /\ readTs' = readTs
        /\ pgVer' = [k \in Key |-> [s \in Ts |->
                         IF k \in WrittenKeys(t) /\ s = c
                         THEN writes[t][k]
@@ -172,7 +184,11 @@ L2ReadVal(k, t) ==
 THEOREM TL2RefinesTxnLayer == TL2 => TL
 
 (* The read-path correctness theorem (OB-4 with content): routing the read
-   through page-then-history-store returns the abstract snapshot value. *)
+   through page-then-history-store returns the abstract snapshot value.
+   No proof yet -- P-4; CHOOSE-max reasoning, blocked on the backend
+   instantiation limitations (formal/README.md).  tlapm does not count
+   proof-less theorems as obligations, so the 31/31 proved above EXCLUDES
+   this theorem. *)
 THEOREM L2ReadMatchesSnap ==
   TL2 => [](\A t \in Txn, k \in Key :
               txnStatus[t] = "active" =>
@@ -225,16 +241,37 @@ LEMMA TL2NextImpliesTLNext ==
 
 THEOREM TL2RefinesTL == TL2Init /\ [][TL2Next]_tl2vars => TLInit /\ [][TLNext]_tlvars
 <1>1. TL2Init => TLInit BY TL2InitOK
-<1>2. TL2Next => TLNext \/ UNCHANGED tlvars BY TL2NextImpliesTLNext
-<1>3. QED BY <1>1, <1>2, PTL DEF TL2, TL2Init, TL2Next, tl2vars, TL, TLInit, TLNext, tlvars
+<1>2. [TL2Next]_tl2vars => [TLNext]_tlvars
+  BY TL2NextImpliesTLNext DEF TL2Next, tl2vars, TLNext, tlvars
+<1>3. QED BY <1>1, <1>2, PTL DEF TL2, TLInit, TLNext, tlvars
 
 (* ---- P-3: storage invariants preserved ---- *)
 
 LEMMA EvictPreservesMerged == \A k \in Key, s \in Ts : Merged /\ Evict(k, s) => Merged'
   BY SMTT(300) DEF Merged, Evict, MinPageTs, WrittenKeys
 
+(* Inline chain: CommitAtGivesFacts-style projection, then the merge
+   argument over inline update equations (no DEF-unfolded constructor). *)
+LEMMA TL2CommitGivesFacts == \A t \in Txn :
+    TL2Commit(t) => \E c \in Ts :
+      /\ now' = c
+      /\ \A k \in Key, s \in Ts :
+           version'[k][s] = IF k \in WrittenKeys(t) /\ s = c
+                            THEN writes[t][k]
+                            ELSE version[k][s]
+      /\ pgVer' = [k \in Key |-> [s \in Ts |-> IF k \in WrittenKeys(t) /\ s = c
+                                   THEN writes[t][k]
+                                   ELSE pgVer[k][s]]]
+      /\ hsVer' = hsVer
+      /\ \A k \in Key, s \in Ts :
+           pgVer'[k][s] = IF k \in WrittenKeys(t) /\ s = c
+                          THEN writes[t][k]
+                          ELSE pgVer[k][s]
+  BY DEF TL2Commit, WrittenKeys
+
 LEMMA CommitPreservesMerged == \A t \in Txn : Merged /\ TL2Commit(t) => Merged'
-  BY DEF Merged, TL2Commit, TLCommit, WrittenKeys
+<1>. QED
+  BY TL2CommitGivesFacts DEF Merged, WrittenKeys
 
 (***************************************************************************)
 (* Proof obligations (milestone M2b/M3, TLAPS):                            *)

@@ -68,18 +68,30 @@ be designed with that rendering in mind from the start.
    parses; TLC sanity clean; 29/36 TLAPS obligations proved** (see Proof
    status below).
 2. `TxnLayer.tla`: L1 spec incl. prepared transactions; abstraction relation;
-   prove `TxnLayer ⇒ ATxn`. — **spec complete; parses; TLC sanity clean;
-   31/32 TLAPS obligations proved (all step correspondence); the final QED
-   awaits OB-1, the `TLInv` inductiveness proof.**
+   prove `TxnLayer ⇒ ATxn`. — **spec complete; TLC sanity clean; 40/47 TLAPS
+   obligations proved** (all correspondence lemmas OB-2/OB-3/OB-5). Open:
+   the OB-1 init lemmas (TLInit ⇒ each TLInv conjunct) and the refinement
+   QED, which needs `TL ⇒ []TLInv` — the step-correspondence fact is
+   conditional on `TLInv` (L1's conflict detection is snapshot-mediated,
+   unlike L2's conjunctive actions).
 
 ## Proof status and environment
 
-- TLAPS: built at `/home/ec2-user/tlapm-src` (`_build/default/src/tlapm.exe`;
-  zenon 0.8.4 + z3 4.15.4 bundled; Isabelle2025 bundled but its backend in
-  this dev build generates near-empty theories — Isabelle-routed methods do
-  not work). tlapm's bundled z3 invocation uses `smt.MBQI=true`, which makes
-  z3 diverge; a wrapper at `/home/ec2-user/tlapm-z3-wrapper/z3` (symlinked as
-  `backends/bin/z3`) strips that option and is required for anything to prove.
+- TLAPS: two builds in play. Primary: the dune-based dev build at
+  `/home/ec2-user/tlapm-src` (`_build/default/src/tlapm.exe`; zenon 0.8.4 +
+  z3 4.15.4 bundled; Isabelle2025 bundled but its backend generates
+  near-empty theories — Isabelle-routed methods do not work). tlapm's z3
+  invocation uses `smt.MBQI=true`, which makes z3 diverge; a wrapper at
+  `/home/ec2-user/tlapm-z3-wrapper/z3` (symlinked as `backends/bin/z3`)
+  strips that option and is required for anything to prove.
+  Cross-check: TLAPS 1.5.0 built from the same repo at `a963bd3`
+  (`/home/ec2-user/tlapm-1.5`, zenon rebuilt under an OCaml 4.14.1 switch
+  at `/home/ec2-user/tlapm-1.5-install/backends/bin/`). 1.5 fails the same
+  ATxn obligations as the dev build — confirming the remaining items are
+  genuinely beyond zenon/SMT instantiation, not a dev-build artifact.
+  1.5's PTL needs Isabelle (unavailable), so temporal QEDs go through the
+  dev build's LS4-based PTL: current practice is a two-system split, each
+  obligation machine-checked by one of the two.
 - Working proof idioms: `EXTENDS TLAPS`; `BY SMTT(seconds)` / default zenon /
   `PTL` for temporal QEDs (fast internal PTL prover, no Isabelle needed).
 - ATxn (`formal/specs/ATxn.tla`): 29/36 obligations TLAPS-checked after the
@@ -134,7 +146,14 @@ be designed with that rendering in mind from the start.
 3. `CrashDurability`: crash/recovery environment model; prove the durable-update
    property at L1.
 4. `HSPages.tla`: L2; prove `HSPages ⇒ TxnLayer` (RTS/eviction env constraints
-   fall out as assumptions to be discharged by L3).
+   fall out as assumptions to be discharged by L3). — **COMPLETE: 31/31 TLAPS
+   obligations proved, including `TL2RefinesTL` — L2 is fully
+   proof-connected to L1.** (The Paxos-style bracket-to-bracket QED works;
+   L2's step correspondence is unconditional because each L2 action
+   conjuncts the L1 action, so no invariant is needed for refinement — it
+   is needed for the durability property, not the refinement.) The
+   read-path theorem `L2ReadMatchesSnap` is stated but unproved (P-4,
+   blocked on the quantified-instantiation wall).
 5. `CkptDisk.tla`: L3; prove `CkptDisk+Crash ⇒ HSPages`, closing the chain.
 
 ## Status

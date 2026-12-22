@@ -45,8 +45,18 @@ browser UI.</p>
   <tr><td><code>TLPreparedCommit</code> (unconditional)</td><td>commit of a <code>WT_TXN_PREPARED</code> transaction</td><td>safety carried by invariant <code>PreparedSafe</code></td></tr>
 </table>
 
-<h2>L2 <code>HSPages</code> — history store / pages</h2>
-<p class="todo">Not started.</p>
+<h2>L2 <code>HSPages</code> — history store / pages (refines L1)</h2>
+<p>Spec: <code>formal/specs/HSPages.tla</code> (drafted; <strong>31/31 TLAPS obligations
+proved</strong>, incl. <code>TL2RefinesTL</code>; the read-path theorem
+<code>L2ReadMatchesSnap</code> is stated but unproved — P-4).</p>
+<table>
+  <tr><th>Spec element</th><th>Code counterpart</th><th>Abstractions</th></tr>
+  <tr><td><code>pgVer</code>/<code>hsVer</code> split + <code>Merged</code> (logical log = page-first merge)</td><td>update chains on pages vs. history store (src/history/history_store.c)</td><td>single key-value chain; no page images, no on-page update allocation</td></tr>
+  <tr><td><code>Evict(k, s)</code> env: move oldest on-page version to HS, guarded by <code>s <= oldest</code></td><td><code>__wt_hs_insert</code> + cache-eviction destage (src/evict/evict_page.c)</td><td>no cache pressure/capacity, no whole-page eviction, no disk I/O; move is value-preserving and atomic (WT's fold is a rewrite)</td></tr>
+  <tr><td><code>PageNewer</code> (HS entries never newer than page entries; oldest-first fold)</td><td>fold-order discipline in eviction (<code>__wt_hs_insert_updates</code> ordering)</td><td>stated as invariant, enforced via the oldest-first Evict guard</td></tr>
+  <tr><td><code>L2ReadVal</code> (page-first, then HS)</td><td>read path: page update chain, then <code>__wt_hs_lookup</code> (src/include/btree_inline.h)</td><td>correctness = <code>L2ReadMatchesSnap</code> (P-4, unproved); no tombstone/stop-timestamp windows</td></tr>
+  <tr><td>Not modeled</td><td>rollback-to-stable pruning, base-image fold, prepared-update HS residency</td><td>deferred to the RTS milestone</td></tr>
+</table>
 
 <h2>L3 <code>CkptDisk</code> — checkpoint / disk / crash</h2>
 <p class="todo">Not started.</p>
